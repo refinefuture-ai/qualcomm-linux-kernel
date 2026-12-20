@@ -2587,40 +2587,85 @@ static bool fastrpc_remap_unmap(struct iommu_domain *domain, unsigned long iova,
 	return unmapped == length;
 }
 
-/* Maps runs @run[@n] at @iova; unrolls its own entries on failure. */
+/*
+ * Maps the bytes [@from, @to) of the runs @run[@n] at @iova + @from; unrolls
+ * its own entries on failure.
+ */
 static int fastrpc_remap_map(struct iommu_domain *domain, unsigned long iova,
-			     const struct fastrpc_page_run *run, u32 n, int prot)
+			     const struct fastrpc_page_run *run, u32 n,
+			     u64 from, u64 to, int prot)
 {
 	u32 r;
 	int err;
 
 	for (r = 0; r < n; ++r) {
-		err = iommu_map(domain, iova + run[r].offset, run[r].pa,
-				run[r].length, prot, GFP_KERNEL);
+		const u64 begin = max_t(u64, from, run[r].offset);
+		const u64 end = min_t(u64, to, run[r].offset + run[r].length);
+
+		if (begin >= end)
+			continue;
+		err = iommu_map(domain, iova + begin,
+				run[r].pa + (begin - run[r].offset), end - begin,
+				prot, GFP_KERNEL);
 		if (err) {
-			if (run[r].offset)
-				iommu_unmap(domain, iova, run[r].offset);
+			if (begin > from)
+				iommu_unmap(domain, iova + from, begin - from);
 			return err;
 		}
 	}
 	return 0;
 }
 
-/* Blocks of the window at @iova whose translation is not @run[@n]'s. */
+/*
+ * Blocks in [@from, @to) of the window at @iova whose translation is not
+ * @run[@n]'s.
+ */
 static u32 fastrpc_remap_mismatches(struct iommu_domain *domain,
-				    unsigned long iova, u64 length,
+				    unsigned long iova, u64 from, u64 to,
 				    const struct fastrpc_page_run *run, u32 n)
 {
 	u64 offset;
 	u32 bad = 0;
 
-	for (offset = 0; offset < length; offset += FASTRPC_REMAP_BLOCK) {
+	for (offset = from; offset < to; offset += FASTRPC_REMAP_BLOCK) {
 		const phys_addr_t pa = iommu_iova_to_phys(domain, iova + offset);
 
 		if (!pa || pa != fastrpc_run_pa(run, n, offset))
 			++bad;
 	}
 	return bad;
+}
+
+/*
+ * Shows a page of @length bytes (@run[@n]) in the window at @iova, whose
+ * bytes [@length, @span) show the window's own runs @own[@own_n]; the
+ * window's [0, @span) is unmapped. Every block shown is read back. On
+ * failure nothing of [0, @span) stays mapped.
+ */
+static int fastrpc_remap_show(struct iommu_domain *domain, unsigned long iova,
+			      const struct fastrpc_page_run *run, u32 n,
+			      u64 length, const struct fastrpc_page_run *own,
+			      u32 own_n, u64 span, int prot)
+{
+	int err;
+
+	err = fastrpc_remap_map(domain, iova, run, n, 0, length, prot);
+	if (err)
+		return err;
+	if (span > length) {
+		err = fastrpc_remap_map(domain, iova, own, own_n, length, span,
+					prot);
+		if (err) {
+			iommu_unmap(domain, iova, length);
+			return err;
+		}
+	}
+	if (fastrpc_remap_mismatches(domain, iova, 0, length, run, n) ||
+	    fastrpc_remap_mismatches(domain, iova, length, span, own, own_n)) {
+		fastrpc_remap_unmap(domain, iova, span);
+		return -EIO;
+	}
+	return 0;
 }
 
 static int fastrpc_req_mem_remap(struct fastrpc_user *fl, char __user *argp)
@@ -2633,6 +2678,7 @@ static int fastrpc_req_mem_remap(struct fastrpc_user *fl, char __user *argp)
 	struct iommu_domain *domain;
 	struct fastrpc_page *page;
 	u32 own_runs = 0, previous_runs;
+	u64 previous_length, span;
 	unsigned long iova;
 	u64 begin;
 	int prot, err;
@@ -2659,8 +2705,10 @@ static int fastrpc_req_mem_remap(struct fastrpc_user *fl, char __user *argp)
 		goto unlock;
 	}
 	iova = map->table ? sg_dma_address(map->table->sgl) : 0;
+	/* A page no longer than the window (decision 69: an expert page is
+	 * its real blocks, the window's tail shows the window's own). */
 	if (!domain || !map->table || (map->attr & FASTRPC_ATTR_SECUREMAP) ||
-	    map->len != page->length || map->size != map->len ||
+	    page->length > map->len || map->size != map->len ||
 	    !IS_ALIGNED(iova | map->len, FASTRPC_REMAP_BLOCK)) {
 		err = -EINVAL;
 		goto unlock;
@@ -2672,34 +2720,34 @@ static int fastrpc_req_mem_remap(struct fastrpc_user *fl, char __user *argp)
 	/* What dma-iommu mapped the window with (DMA_BIDIRECTIONAL). */
 	prot = IOMMU_READ | IOMMU_WRITE |
 	       (dev_is_dma_coherent(dev) ? IOMMU_CACHE : 0);
+	err = fastrpc_page_runs(map->table, map->len, &own, &own_runs);
+	if (err)
+		goto unlock;
 	if (map->remap_page) {
 		previous = map->remap_page->run;
 		previous_runs = map->remap_page->runs;
+		previous_length = map->remap_page->length;
 	} else {
-		err = fastrpc_page_runs(map->table, map->len, &own, &own_runs);
-		if (err)
-			goto unlock;
 		previous = own;
 		previous_runs = own_runs;
+		previous_length = map->len;
 	}
-	if (!fastrpc_remap_unmap(domain, iova, map->len)) {
+	/* Only the blocks either page covers change; the rest of the window
+	 * shows its own blocks before and after. */
+	span = max_t(u64, previous_length, page->length);
+	if (!fastrpc_remap_unmap(domain, iova, span)) {
 		dev_err(dev, "remap: window 0x%llx was not fully mapped\n",
 			map->raddr);
 		err = -EIO;
 		goto unlock;
 	}
-	err = fastrpc_remap_map(domain, iova, page->run, page->runs, prot);
-	if (!err && fastrpc_remap_mismatches(domain, iova, map->len, page->run,
-					     page->runs)) {
-		fastrpc_remap_unmap(domain, iova, map->len);
-		err = -EIO;
-	}
+	err = fastrpc_remap_show(domain, iova, page->run, page->runs,
+				 page->length, own, own_runs, span, prot);
 	if (err) {
 		/* Roll back: the window shows its previous page again. */
-		if (fastrpc_remap_map(domain, iova, previous, previous_runs,
-				      prot) ||
-		    fastrpc_remap_mismatches(domain, iova, map->len, previous,
-					     previous_runs))
+		if (fastrpc_remap_show(domain, iova, previous, previous_runs,
+				       previous_length, own, own_runs, span,
+				       prot))
 			dev_err(dev, "remap: window 0x%llx rollback failed\n",
 				map->raddr);
 		goto unlock;

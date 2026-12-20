@@ -181,9 +181,11 @@ struct fastrpc_mem_page {
 
 /*
  * MEM_REMAP: re-points a MEM_MAP window's IOVA range at a registered page of
- * its length (one TLBIASID), reads every block back (iommu_iova_to_phys
- * against the page's runs) and, on any failure, maps the window's previous
- * page again: the window is never left unmapped. The DSP's VA -> DSP
+ * at most its length (one TLBIASID): the page's blocks from the window's
+ * start, the window's own blocks after the page's end. Only the blocks the
+ * previous or the new page covers change. It reads every changed block back
+ * (iommu_iova_to_phys against the runs) and, on any failure, maps the
+ * window's previous page again: the window is never left unmapped. The DSP's VA -> DSP
  * physical (SID | IOVA) mapping is unchanged; the DSP must hold no cached
  * line of the window across a remap.
  */
