@@ -18,6 +18,10 @@
 #define FASTRPC_IOCTL_MEM_UNMAP		_IOWR('R', 11, struct fastrpc_mem_unmap)
 #define FASTRPC_IOCTL_SET_OPTION	_IOWR('R', 12, struct fastrpc_ioctl_set_option)
 #define FASTRPC_IOCTL_GET_DSP_INFO	_IOWR('R', 13, struct fastrpc_ioctl_capability)
+/* AP-only window remap: no DSP message (REFFT, decision 61). */
+#define FASTRPC_IOCTL_MEM_PAGE_ADD	_IOWR('R', 64, struct fastrpc_mem_page)
+#define FASTRPC_IOCTL_MEM_PAGE_DEL	_IOWR('R', 65, struct fastrpc_mem_page)
+#define FASTRPC_IOCTL_MEM_REMAP		_IOWR('R', 66, struct fastrpc_mem_remap)
 
 /**
  * enum fastrpc_map_flags - control flags for mapping memory on DSP user process
@@ -160,6 +164,36 @@ struct fastrpc_ioctl_set_option {
 	__u32 request_id;	/* Request type (e.g., FASTRPC_POLL_MODE) */
 	__u32 value;	/* Request-specific value */
 	__s32 reserved[6];
+};
+
+/*
+ * A page for MEM_REMAP: a dma-buf of whole 2 MiB SMMU blocks whose physical
+ * runs the driver records once (PAGE_ADD), holding a reference to it until
+ * PAGE_DEL or close. PAGE_DEL refuses a page a window shows.
+ */
+struct fastrpc_mem_page {
+	__s32 fd;		/* PAGE_ADD: the page's dma-buf */
+	__u32 page_id;		/* PAGE_ADD: [out]; PAGE_DEL: [in] */
+	__u64 length;		/* PAGE_ADD: whole 2 MiB blocks */
+	__u32 runs;		/* PAGE_ADD: [out] physically contiguous runs */
+	__s32 reserved[5];
+};
+
+/*
+ * MEM_REMAP: re-points a MEM_MAP window's IOVA range at a registered page of
+ * its length (one TLBIASID), reads every block back (iommu_iova_to_phys
+ * against the page's runs) and, on any failure, maps the window's previous
+ * page again: the window is never left unmapped. The DSP's VA -> DSP
+ * physical (SID | IOVA) mapping is unchanged; the DSP must hold no cached
+ * line of the window across a remap.
+ */
+struct fastrpc_mem_remap {
+	__s32 window_fd;	/* the fd of the window's MEM_MAP */
+	__u32 page_id;		/* the registered page to show */
+	__u64 window_vaddr;	/* the window's DSP VA (MEM_MAP's vaddrout) */
+	__u64 dsp_pa;		/* [out] the window's DSP physical address */
+	__u64 elapsed_ns;	/* [out] the remap's time in the driver */
+	__s32 reserved[4];
 };
 
 struct fastrpc_ioctl_capability {

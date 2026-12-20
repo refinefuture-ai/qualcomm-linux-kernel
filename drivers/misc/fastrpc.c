@@ -26,6 +26,9 @@
 #include <linux/bitops.h>
 #include <linux/compiler.h>
 #include <linux/iopoll.h>
+#include <linux/dma-map-ops.h>
+#include <linux/ktime.h>
+#include <linux/sizes.h>
 
 #define ADSP_DOMAIN_ID (0)
 #define MDSP_DOMAIN_ID (1)
@@ -225,6 +228,26 @@ struct fastrpc_dma_buf_attachment {
 	struct list_head node;
 };
 
+/* MEM_REMAP's SMMU block: every page and window is whole blocks. */
+#define FASTRPC_REMAP_BLOCK	SZ_2M
+
+/* One physically contiguous run of a page. */
+struct fastrpc_page_run {
+	phys_addr_t pa;
+	u64 offset;
+	u64 length;
+};
+
+/* A registered page (PAGE_ADD): its dma-buf reference and physical runs. */
+struct fastrpc_page {
+	struct list_head node;
+	u32 id;
+	struct dma_buf *buf;
+	u64 length;
+	u32 runs;
+	struct fastrpc_page_run *run;
+};
+
 struct fastrpc_map {
 	struct list_head node;
 	struct fastrpc_user *fl;
@@ -238,6 +261,8 @@ struct fastrpc_map {
 	u64 len;
 	u64 raddr;
 	u32 attr;
+	/* The page its IOVA shows (MEM_REMAP); NULL: its own buffer. */
+	struct fastrpc_page *remap_page;
 	struct kref refcount;
 };
 
@@ -333,6 +358,10 @@ struct fastrpc_user {
 	spinlock_t lock;
 	/* lock for allocations */
 	struct mutex mutex;
+	/* Registered pages (PAGE_ADD) and the lock of every remap */
+	struct list_head pages;
+	struct mutex remap_lock;
+	u32 next_page_id;
 	/* Reference count */
 	struct kref refcount;
 };
@@ -508,12 +537,20 @@ static void fastrpc_channel_ctx_put(struct fastrpc_channel_ctx *cctx)
 
 static void fastrpc_context_put(struct fastrpc_invoke_ctx *ctx);
 
+static void fastrpc_page_free(struct fastrpc_page *page)
+{
+	dma_buf_put(page->buf);
+	kvfree(page->run);
+	kfree(page);
+}
+
 static void fastrpc_user_free(struct kref *ref)
 {
 	struct fastrpc_user *fl = container_of(ref, struct fastrpc_user, refcount);
 	struct fastrpc_invoke_ctx *ctx, *n;
 	struct fastrpc_map *map, *m;
 	struct fastrpc_buf *buf, *b;
+	struct fastrpc_page *page, *p;
 
 	fastrpc_buf_free(fl->init_mem);
 
@@ -535,7 +572,14 @@ static void fastrpc_user_free(struct kref *ref)
 		fastrpc_buf_free(buf);
 	}
 
+	/* After every map: no window still shows a page. */
+	list_for_each_entry_safe(page, p, &fl->pages, node) {
+		list_del(&page->node);
+		fastrpc_page_free(page);
+	}
+
 	fastrpc_channel_ctx_put(fl->cctx);
+	mutex_destroy(&fl->remap_lock);
 	mutex_destroy(&fl->mutex);
 	kfree(fl);
 }
@@ -1808,6 +1852,8 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 	INIT_LIST_HEAD(&fl->interrupted);
 	INIT_LIST_HEAD(&fl->maps);
 	INIT_LIST_HEAD(&fl->mmaps);
+	INIT_LIST_HEAD(&fl->pages);
+	mutex_init(&fl->remap_lock);
 	INIT_LIST_HEAD(&fl->user);
 	fl->cctx = cctx;
 	fl->is_secure_dev = fdevice->secure;
@@ -1815,6 +1861,7 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 	fl->sctx = fastrpc_session_alloc(fl);
 	if (!fl->sctx) {
 		dev_err(&cctx->rpdev->dev, "No session available\n");
+		mutex_destroy(&fl->remap_lock);
 		mutex_destroy(&fl->mutex);
 		kfree(fl);
 
@@ -2338,6 +2385,337 @@ err_invoke:
 	return err;
 }
 
+/*
+ * AP-only window remap (REFFT, decision 61). A window is a MEM_MAP whose
+ * DSP VA -> DSP physical (SID | IOVA) mapping stays fixed; MEM_REMAP
+ * re-points the IOVA range's SMMU entries at a registered page's blocks,
+ * with no DSP message.
+ */
+
+/* @table's first @length bytes as merged physical runs of whole blocks. */
+static int fastrpc_page_runs(struct sg_table *table, u64 length,
+			     struct fastrpc_page_run **runs, u32 *count)
+{
+	struct fastrpc_page_run *run;
+	struct scatterlist *sg;
+	u64 offset = 0;
+	unsigned int i;
+	u32 n = 0;
+
+	run = kvcalloc(table->orig_nents, sizeof(*run), GFP_KERNEL);
+	if (!run)
+		return -ENOMEM;
+	for_each_sgtable_sg(table, sg, i) {
+		const phys_addr_t pa = sg_phys(sg);
+		u64 len;
+
+		if (offset >= length)
+			break;
+		len = min_t(u64, sg->length, length - offset);
+		if (n && run[n - 1].pa + run[n - 1].length == pa)
+			run[n - 1].length += len;
+		else
+			run[n++] = (struct fastrpc_page_run){ pa, offset, len };
+		offset += len;
+	}
+	if (offset != length)
+		goto bad;
+	for (i = 0; i < n; ++i) {
+		if (!IS_ALIGNED(run[i].pa | run[i].offset | run[i].length,
+				FASTRPC_REMAP_BLOCK))
+			goto bad;
+	}
+	*runs = run;
+	*count = n;
+	return 0;
+bad:
+	kvfree(run);
+	return -EINVAL;
+}
+
+/* The physical address of byte @offset of the runs @run[@n]. */
+static phys_addr_t fastrpc_run_pa(const struct fastrpc_page_run *run, u32 n,
+				  u64 offset)
+{
+	u32 r;
+
+	for (r = 0; r < n; ++r) {
+		if (offset >= run[r].offset &&
+		    offset < run[r].offset + run[r].length)
+			return run[r].pa + (offset - run[r].offset);
+	}
+	return 0;
+}
+
+static struct fastrpc_page *fastrpc_page_find(struct fastrpc_user *fl, u32 id)
+{
+	struct fastrpc_page *page;
+
+	list_for_each_entry(page, &fl->pages, node) {
+		if (page->id == id)
+			return page;
+	}
+	return NULL;
+}
+
+/* Whether a map other than @except shows @page. */
+static bool fastrpc_page_shown(struct fastrpc_user *fl,
+			       const struct fastrpc_page *page,
+			       const struct fastrpc_map *except)
+{
+	struct fastrpc_map *map;
+	bool shown = false;
+
+	spin_lock(&fl->lock);
+	list_for_each_entry(map, &fl->maps, node) {
+		if (map != except && map->remap_page == page) {
+			shown = true;
+			break;
+		}
+	}
+	spin_unlock(&fl->lock);
+	return shown;
+}
+
+static int fastrpc_req_mem_page_add(struct fastrpc_user *fl, char __user *argp)
+{
+	struct fastrpc_map *map = NULL;
+	struct fastrpc_mem_page req;
+	struct fastrpc_page *page;
+	int err;
+
+	if (copy_from_user(&req, argp, sizeof(req)))
+		return -EFAULT;
+	if (!req.length || !IS_ALIGNED(req.length, FASTRPC_REMAP_BLOCK))
+		return -EINVAL;
+	page = kzalloc(sizeof(*page), GFP_KERNEL);
+	if (!page)
+		return -ENOMEM;
+	page->buf = dma_buf_get(req.fd);
+	if (IS_ERR(page->buf)) {
+		err = PTR_ERR(page->buf);
+		kfree(page);
+		return err;
+	}
+	page->length = req.length;
+	if (page->buf->size < req.length) {
+		err = -EINVAL;
+		goto bail;
+	}
+	if (!fastrpc_map_lookup(fl, req.fd, &map) && !fastrpc_map_get(map)) {
+		/* Mapped into the PD already: its own attachment's runs. */
+		err = (!map->table || (map->attr & FASTRPC_ATTR_SECUREMAP)) ?
+			-EINVAL :
+			fastrpc_page_runs(map->table, req.length, &page->run,
+					  &page->runs);
+		fastrpc_map_put(map);
+	} else {
+		/* A temporary attachment mapping: the runs, then it goes. */
+		struct dma_buf_attachment *attach;
+		struct sg_table *table;
+
+		attach = dma_buf_attach(page->buf, fl->sctx->dev);
+		if (IS_ERR(attach)) {
+			err = PTR_ERR(attach);
+			goto bail;
+		}
+		table = dma_buf_map_attachment_unlocked(attach,
+							DMA_BIDIRECTIONAL);
+		if (IS_ERR(table)) {
+			err = PTR_ERR(table);
+		} else {
+			err = fastrpc_page_runs(table, req.length, &page->run,
+						&page->runs);
+			dma_buf_unmap_attachment_unlocked(attach, table,
+							  DMA_BIDIRECTIONAL);
+		}
+		dma_buf_detach(page->buf, attach);
+	}
+	if (err)
+		goto bail;
+	mutex_lock(&fl->remap_lock);
+	page->id = fl->next_page_id++;
+	list_add_tail(&page->node, &fl->pages);
+	mutex_unlock(&fl->remap_lock);
+	req.page_id = page->id;
+	req.runs = page->runs;
+	/* The page stays registered; PAGE_DEL or close releases it. */
+	return copy_to_user(argp, &req, sizeof(req)) ? -EFAULT : 0;
+bail:
+	dma_buf_put(page->buf);
+	kvfree(page->run);
+	kfree(page);
+	return err;
+}
+
+static int fastrpc_req_mem_page_del(struct fastrpc_user *fl, char __user *argp)
+{
+	struct fastrpc_mem_page req;
+	struct fastrpc_page *page;
+	int err = 0;
+
+	if (copy_from_user(&req, argp, sizeof(req)))
+		return -EFAULT;
+	mutex_lock(&fl->remap_lock);
+	page = fastrpc_page_find(fl, req.page_id);
+	if (!page)
+		err = -ENOENT;
+	else if (fastrpc_page_shown(fl, page, NULL))
+		err = -EBUSY;
+	else
+		list_del(&page->node);
+	mutex_unlock(&fl->remap_lock);
+	if (!err)
+		fastrpc_page_free(page);
+	return err;
+}
+
+/* Unmaps a whole window with one TLBIASID; false if not fully mapped. */
+static bool fastrpc_remap_unmap(struct iommu_domain *domain, unsigned long iova,
+				u64 length)
+{
+	struct iommu_iotlb_gather gather;
+	size_t unmapped;
+
+	iommu_iotlb_gather_init(&gather);
+	/* io-pgtable skips its per-block TLBIs for a queued gather; every
+	 * entry is a block leaf, so no table is freed under the walker. */
+	gather.queued = true;
+	unmapped = iommu_unmap_fast(domain, iova, length, &gather);
+	iommu_flush_iotlb_all(domain);
+	iommu_iotlb_sync(domain, &gather);
+	return unmapped == length;
+}
+
+/* Maps runs @run[@n] at @iova; unrolls its own entries on failure. */
+static int fastrpc_remap_map(struct iommu_domain *domain, unsigned long iova,
+			     const struct fastrpc_page_run *run, u32 n, int prot)
+{
+	u32 r;
+	int err;
+
+	for (r = 0; r < n; ++r) {
+		err = iommu_map(domain, iova + run[r].offset, run[r].pa,
+				run[r].length, prot, GFP_KERNEL);
+		if (err) {
+			if (run[r].offset)
+				iommu_unmap(domain, iova, run[r].offset);
+			return err;
+		}
+	}
+	return 0;
+}
+
+/* Blocks of the window at @iova whose translation is not @run[@n]'s. */
+static u32 fastrpc_remap_mismatches(struct iommu_domain *domain,
+				    unsigned long iova, u64 length,
+				    const struct fastrpc_page_run *run, u32 n)
+{
+	u64 offset;
+	u32 bad = 0;
+
+	for (offset = 0; offset < length; offset += FASTRPC_REMAP_BLOCK) {
+		const phys_addr_t pa = iommu_iova_to_phys(domain, iova + offset);
+
+		if (!pa || pa != fastrpc_run_pa(run, n, offset))
+			++bad;
+	}
+	return bad;
+}
+
+static int fastrpc_req_mem_remap(struct fastrpc_user *fl, char __user *argp)
+{
+	struct device *dev = fl->sctx->dev;
+	struct fastrpc_page_run *own = NULL;
+	const struct fastrpc_page_run *previous;
+	struct fastrpc_map *map = NULL, *iter;
+	struct fastrpc_mem_remap req;
+	struct iommu_domain *domain;
+	struct fastrpc_page *page;
+	u32 own_runs = 0, previous_runs;
+	unsigned long iova;
+	u64 begin;
+	int prot, err;
+
+	if (copy_from_user(&req, argp, sizeof(req)))
+		return -EFAULT;
+	begin = ktime_get_ns();
+	spin_lock(&fl->lock);
+	list_for_each_entry(iter, &fl->maps, node) {
+		if (iter->fd == req.window_fd && iter->raddr == req.window_vaddr) {
+			if (!fastrpc_map_get(iter))
+				map = iter;
+			break;
+		}
+	}
+	spin_unlock(&fl->lock);
+	if (!map)
+		return -ENOENT;
+	domain = iommu_get_domain_for_dev(dev);
+	mutex_lock(&fl->remap_lock);
+	page = fastrpc_page_find(fl, req.page_id);
+	if (!page) {
+		err = -ENOENT;
+		goto unlock;
+	}
+	iova = map->table ? sg_dma_address(map->table->sgl) : 0;
+	if (!domain || !map->table || (map->attr & FASTRPC_ATTR_SECUREMAP) ||
+	    map->len != page->length || map->size != map->len ||
+	    !IS_ALIGNED(iova | map->len, FASTRPC_REMAP_BLOCK)) {
+		err = -EINVAL;
+		goto unlock;
+	}
+	if (page->buf != map->buf && fastrpc_page_shown(fl, page, map)) {
+		err = -EBUSY;
+		goto unlock;
+	}
+	/* What dma-iommu mapped the window with (DMA_BIDIRECTIONAL). */
+	prot = IOMMU_READ | IOMMU_WRITE |
+	       (dev_is_dma_coherent(dev) ? IOMMU_CACHE : 0);
+	if (map->remap_page) {
+		previous = map->remap_page->run;
+		previous_runs = map->remap_page->runs;
+	} else {
+		err = fastrpc_page_runs(map->table, map->len, &own, &own_runs);
+		if (err)
+			goto unlock;
+		previous = own;
+		previous_runs = own_runs;
+	}
+	if (!fastrpc_remap_unmap(domain, iova, map->len)) {
+		dev_err(dev, "remap: window 0x%llx was not fully mapped\n",
+			map->raddr);
+		err = -EIO;
+		goto unlock;
+	}
+	err = fastrpc_remap_map(domain, iova, page->run, page->runs, prot);
+	if (!err && fastrpc_remap_mismatches(domain, iova, map->len, page->run,
+					     page->runs)) {
+		fastrpc_remap_unmap(domain, iova, map->len);
+		err = -EIO;
+	}
+	if (err) {
+		/* Roll back: the window shows its previous page again. */
+		if (fastrpc_remap_map(domain, iova, previous, previous_runs,
+				      prot) ||
+		    fastrpc_remap_mismatches(domain, iova, map->len, previous,
+					     previous_runs))
+			dev_err(dev, "remap: window 0x%llx rollback failed\n",
+				map->raddr);
+		goto unlock;
+	}
+	map->remap_page = page->buf == map->buf ? NULL : page;
+	req.dsp_pa = map->phys;
+	req.elapsed_ns = ktime_get_ns() - begin;
+unlock:
+	mutex_unlock(&fl->remap_lock);
+	kvfree(own);
+	fastrpc_map_put(map);
+	if (err)
+		return err;
+	return copy_to_user(argp, &req, sizeof(req)) ? -EFAULT : 0;
+}
+
 static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 				 unsigned long arg)
 {
@@ -2381,6 +2759,15 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 		break;
 	case FASTRPC_IOCTL_GET_DSP_INFO:
 		err = fastrpc_get_dsp_info(fl, argp);
+		break;
+	case FASTRPC_IOCTL_MEM_PAGE_ADD:
+		err = fastrpc_req_mem_page_add(fl, argp);
+		break;
+	case FASTRPC_IOCTL_MEM_PAGE_DEL:
+		err = fastrpc_req_mem_page_del(fl, argp);
+		break;
+	case FASTRPC_IOCTL_MEM_REMAP:
+		err = fastrpc_req_mem_remap(fl, argp);
 		break;
 	default:
 		err = -ENOTTY;
